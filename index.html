@@ -13,10 +13,13 @@ function isAuthorized(req) {
     return false;
   }
 
-  // Decode Base64 "code:password" string
   const base64Credentials = authHeader.split(' ')[1];
   const credentials = Buffer.from(base64Credentials, 'base64').toString('utf8');
-  const [code, password] = credentials.split(':');
+  const separatorIndex = credentials.indexOf(':');
+  if (separatorIndex === -1) return false;
+
+  const code = credentials.slice(0, separatorIndex);
+  const password = credentials.slice(separatorIndex + 1);
 
   return code === REQUIRED_CODE && password === REQUIRED_PASS;
 }
@@ -25,12 +28,21 @@ function isAuthorized(req) {
 const proxyServer = http.createServer((clientReq, clientRes) => {
   if (!isAuthorized(clientReq)) {
     console.log(`[BLOCKED HTTP] Unauthorized attempt to ${clientReq.url}`);
-    clientRes.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="Git Proxy"' });
+    clientRes.writeHead(407, {
+      'Proxy-Authenticate': 'Basic realm="Git Proxy"',
+    });
     return clientRes.end('Proxy Authentication Required');
   }
 
+  let targetUrl;
+  try {
+    targetUrl = new URL(clientReq.url);
+  } catch {
+    clientRes.writeHead(400);
+    return clientRes.end('Bad Request: Expected absolute proxy URL');
+  }
+
   console.log(`[AUTHORIZED HTTP] ${clientReq.method} ${clientReq.url}`);
-  const targetUrl = new URL(clientReq.url);
 
   // Strip the proxy-authorization header before forwarding to the real server
   const headers = { ...clientReq.headers };
@@ -51,7 +63,9 @@ const proxyServer = http.createServer((clientReq, clientRes) => {
 
   proxyReq.on('error', (err) => {
     console.error('Proxy Request Error:', err.message);
-    clientRes.writeHead(502);
+    if (!clientRes.headersSent) {
+      clientRes.writeHead(502);
+    }
     clientRes.end('Bad Gateway');
   });
 
@@ -80,8 +94,13 @@ proxyServer.on('connect', (req, clientSocket, head) => {
   });
 
   serverSocket.on('error', (err) => {
-    console.error('Tunnel Error:', err.message);
+    console.error('Tunnel Server Error:', err.message);
     clientSocket.end();
+  });
+
+  clientSocket.on('error', (err) => {
+    console.error('Tunnel Client Error:', err.message);
+    serverSocket.end();
   });
 });
 
