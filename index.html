@@ -1,0 +1,90 @@
+const http = require('http');
+const net = require('net');
+const { URL } = require('url');
+
+const PORT = 8080;
+const REQUIRED_CODE = '2284';
+const REQUIRED_PASS = 'RALLYRACE';
+
+// Helper function to verify the Proxy-Authorization header
+function isAuthorized(req) {
+  const authHeader = req.headers['proxy-authorization'];
+  if (!authHeader || !authHeader.startsWith('Basic ')) {
+    return false;
+  }
+
+  // Decode Base64 "code:password" string
+  const base64Credentials = authHeader.split(' ')[1];
+  const credentials = Buffer.from(base64Credentials, 'base64').toString('utf8');
+  const [code, password] = credentials.split(':');
+
+  return code === REQUIRED_CODE && password === REQUIRED_PASS;
+}
+
+// 1. Handle standard HTTP requests
+const proxyServer = http.createServer((clientReq, clientRes) => {
+  if (!isAuthorized(clientReq)) {
+    console.log(`[BLOCKED HTTP] Unauthorized attempt to ${clientReq.url}`);
+    clientRes.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="Git Proxy"' });
+    return clientRes.end('Proxy Authentication Required');
+  }
+
+  console.log(`[AUTHORIZED HTTP] ${clientReq.method} ${clientReq.url}`);
+  const targetUrl = new URL(clientReq.url);
+
+  // Strip the proxy-authorization header before forwarding to the real server
+  const headers = { ...clientReq.headers };
+  delete headers['proxy-authorization'];
+
+  const options = {
+    hostname: targetUrl.hostname,
+    port: targetUrl.port || 80,
+    path: targetUrl.pathname + targetUrl.search,
+    method: clientReq.method,
+    headers,
+  };
+
+  const proxyReq = http.request(options, (proxyRes) => {
+    clientRes.writeHead(proxyRes.statusCode, proxyRes.headers);
+    proxyRes.pipe(clientRes, { end: true });
+  });
+
+  proxyReq.on('error', (err) => {
+    console.error('Proxy Request Error:', err.message);
+    clientRes.writeHead(502);
+    clientRes.end('Bad Gateway');
+  });
+
+  clientReq.pipe(proxyReq, { end: true });
+});
+
+// 2. Handle HTTPS tunneling (CONNECT)
+proxyServer.on('connect', (req, clientSocket, head) => {
+  if (!isAuthorized(req)) {
+    console.log(`[BLOCKED HTTPS] Unauthorized tunnel attempt to ${req.url}`);
+    clientSocket.write(
+      'HTTP/1.1 407 Proxy Authentication Required\r\n' +
+      'Proxy-Authenticate: Basic realm="Git Proxy"\r\n\r\n'
+    );
+    return clientSocket.end();
+  }
+
+  console.log(`[AUTHORIZED HTTPS] CONNECT ${req.url}`);
+  const [host, port] = req.url.split(':');
+
+  const serverSocket = net.connect(port || 443, host, () => {
+    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    serverSocket.write(head);
+    serverSocket.pipe(clientSocket);
+    clientSocket.pipe(serverSocket);
+  });
+
+  serverSocket.on('error', (err) => {
+    console.error('Tunnel Error:', err.message);
+    clientSocket.end();
+  });
+});
+
+proxyServer.listen(PORT, () => {
+  console.log(`Authenticated proxy running at http://localhost:${PORT}`);
+});
